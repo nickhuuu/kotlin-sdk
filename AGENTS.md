@@ -153,6 +153,7 @@ Lifecycle correctness is part of the public behavior. Changes to startup, cancel
 - Keep normal close, timeout/abort, parent cancellation, and I/O failure paths distinct and testable.
 - Both client runtimes answer a session's pending `session/request_permission` requests only through the `PendingPermissions` race against the session's cancel signal and its end signal. Don't add a second answering path: each request gets exactly one response.
 - The v1 client answers a session's `fs/`, `terminal/` and `elicitation/create` requests only through its holder's `answerUnlessEnded` race against the holder's end signal, which a close or a forget completes (`end`) and which also answers the permission requests. The race ends the app's handler: an elicitation gets `cancel`, the others `-32800`.
+- A prompt flow can throw a `CancellationException` while its turn is still active, for example on an inner timeout. Treat it as a failure unless the turn was asked to cancel or the flow explicitly reported cancellation.
 - Only updates emitted through the v2 `AgentSession.prompt` flow count toward the turn’s lifecycle. The first user message supplies the prompt receipt, and an emitted idle prevents the SDK from sending another if the turn fails.
 
 For WebSocket shutdown, preserve the established sequence: reject new work, enter closing state, drain accepted frames within the configured timeout, then perform a normal WebSocket close. Reserve cancellation/abort for timeout, cancellation, or writer failure.

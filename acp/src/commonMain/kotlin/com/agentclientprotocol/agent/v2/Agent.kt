@@ -38,6 +38,7 @@ import com.agentclientprotocol.model.v2.SetSessionConfigOptionRequest
 import com.agentclientprotocol.model.v2.SetSessionConfigOptionResponse
 import com.agentclientprotocol.model.v2.StatusAuthRequest
 import com.agentclientprotocol.model.v2.UpdateSessionNotification
+import com.agentclientprotocol.protocol.AcpExpectedError
 import com.agentclientprotocol.protocol.AcpRequestCancelledException
 import com.agentclientprotocol.protocol.JsonRpcException
 import com.agentclientprotocol.protocol.Protocol
@@ -54,6 +55,7 @@ import com.agentclientprotocol.rpc.ACPJson
 import com.agentclientprotocol.rpc.JsonRpcErrorCode
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.getAndUpdate
 import kotlinx.atomicfu.update
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CancellationException
@@ -63,6 +65,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.add
@@ -107,18 +111,17 @@ public class Agent(
      * there is no stop reason to carry back, unlike v1's session wrapper.
      */
     private class SessionWrapper(private val session: AgentSession) {
-        private val _activePrompt = atomic(false)
-        private val _turn = atomic<Job?>(null)
+        private data class Turn(val job: Job, val cancelRequested: Boolean = false)
+
+        private class CancelledBeforeInsertion : CancellationException("Prompt cancelled before user message insertion")
+
+        private val _turn = atomic<Turn?>(null)
 
         suspend fun acceptPrompt(
             protocol: Protocol,
             content: List<ContentBlock>,
             _meta: JsonElement?,
         ): RequestOutcome<PromptResponse> {
-            if (!_activePrompt.compareAndSet(expect = false, update = true)) {
-                acpFail("There is already active prompt execution")
-            }
-
             val insertedMessageId = CompletableDeferred<MessageId>()
             /*
              * The turn runs beside the handler rather than in afterResponse: the receipt needs the inserted
@@ -128,10 +131,15 @@ public class Agent(
              */
             val turnScope = CoroutineScope(currentCoroutineContext().minusKey(Job))
             val turn = turnScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                // Register before calling the app: even the first suspension can be interrupted by session/cancel.
+                val job = currentCoroutineContext().job
+                if (!_turn.compareAndSet(null, Turn(job))) {
+                    insertedMessageId.completeExceptionally(AcpExpectedError("There is already active prompt execution"))
+                    return@launch
+                }
+                job.invokeOnCompletion { _turn.value = null }
                 runTurn(protocol, content, _meta, insertedMessageId)
             }
-            _turn.value = turn
-            turn.invokeOnCompletion { _activePrompt.value = false }
 
             try {
                 return RequestOutcome(
@@ -198,15 +206,26 @@ public class Agent(
                     if (!insertedMessageId.isCompleted && update is SessionUpdate.StateUpdate &&
                         (update.state as? StateUpdate.Idle)?.stopReason == StopReason.Cancelled
                     ) {
-                        throw CancellationException("Prompt cancelled before user message insertion")
+                        throw CancelledBeforeInsertion()
                     }
                     sendSessionUpdate(update, event._meta)
                     update.insertedUserMessageId()?.let { insertedMessageId.complete(it) }
                 }
                 check(insertedMessageId.isCompleted) { "Prompt completed without inserting a user message" }
-            } catch (t: Throwable) {
-                // Only this turn completes the deferred, so failing it here means nothing was inserted yet:
-                // the prompt request itself fails and no idle update is owed.
+            } catch (failure: Throwable) {
+                /*
+                 * An inner timeout leaves the turn active. So does session/cancel: the app aborts its own
+                 * work and can still emit updates. Only the former is a failure of the prompt.
+                 */
+                val t = if (failure is CancellationException && failure !is CancelledBeforeInsertion &&
+                    currentCoroutineContext().isActive && _turn.value?.cancelRequested == false
+                ) {
+                    IllegalStateException(failure.message ?: "Prompt flow failed", failure)
+                } else {
+                    failure
+                }
+
+                // If nothing was inserted, fail the receipt without sending an idle update.
                 if (insertedMessageId.completeExceptionally(t)) {
                     if (t is CancellationException) throw t
                     return
@@ -221,49 +240,8 @@ public class Agent(
                         logger.debug(t) { "Reporting a cancelled turn for session ${session.sessionId}" }
                         reportIdle(StopReason.Cancelled)
                     }
-                    /*
-                    Local cancellation: `close()` or `cancelPendingIncomingRequest(s)` is deliberately
-                    discarding the rest of this turn. On a live protocol the client keeps the inserted
-                    message and loses everything after it, so the turn is still owed the idle update that
-                    ends it — and `cancelled` is honest, because the turn really was cancelled, just locally
-                    rather than on the client's asking.
-                     */
-                    /*
-                    FIXME: this branch assumes every CancellationException is a local cancellation, but the
-                     app's own flow can throw one too. Example: an uncaught `withTimeout` inside
-                     `AgentSession.prompt()`, with no `session/cancel` from the client. The client then gets
-                     `idle(cancelled)` for a turn nobody cancelled, and the real failure isn't reported. The
-                     same happens before insertion: the `completeExceptionally` path above rethrows the CE, the
-                     prompt handler's `insertedMessageId.await()` throws it, and `Protocol` answers `-32800
-                     Cancelled` (`toJsonRpcError` in `protocol/Exceptions.kt`) to a prompt the client never
-                     cancelled. #131 fixed only the SDK-made case: a peer's `-32800` response is now
-                     `AcpRequestCancelledException`, handled above.
-
-                     Suggested fix: classify a CE by two facts, whether the turn's job is still active and
-                     whether a `session/cancel` arrived during this turn.
-                     - Job cancelled (`close()`, `cancelPendingIncomingRequest(s)`, `turn.cancel()` from the
-                       prompt handler's `afterResponse`/`onCompletion`): keep this branch as it is.
-                     - Job active and a cancel was requested: still `idle(cancelled)`. The app aborted its
-                       work in response to the client's cancel, and aborted calls often throw.
-                     - Job active and no cancel was requested: treat it like the `else` branch below, an
-                       error log and `idle(stopReason = null)`, and don't rethrow.
-                     A job-state check alone is not enough, and it would regress the second case.
-                     `cancel()` here only calls `session.cancel()` and never cancels the turn's job, so after
-                     a real client cancel the job is still active. The turn needs a cancel-requested flag,
-                     like the `requested` flag of v1's `PromptSession` in `agent/internal/RootSessionWrapper.kt`,
-                     set by `cancel()` for the turn registered when the cancel arrives.
-
-                     Apply the same split before insertion: answer `-32800` only after a cancel, otherwise
-                     fail the receipt with a non-cancellation exception so it becomes `-32603`. Keep the SDK's
-                     own `CancellationException("Prompt cancelled before user message insertion")` thrown in
-                     `collect` above out of the "app CE" case: it runs in an active job too, so it needs its
-                     own exception type or an explicit branch.
-
-                     Cover it with lifecycle tests for each case above, using a client cancel as the control.
-                     The v1 counterpart is the FIXME in `RootSessionWrapper.prompt` in `agent/internal/RootSessionWrapper.kt`.
-                     */
                     is CancellationException -> {
-                        logger.debug(t) { "Reporting a locally cancelled turn for session ${session.sessionId}" }
+                        logger.debug(t) { "Reporting a cancelled turn for session ${session.sessionId}" }
                         reportIdle(StopReason.Cancelled)
                         throw t
                     }
@@ -293,8 +271,12 @@ public class Agent(
          * Killing the flow here would make both impossible.
          */
         suspend fun cancel() {
+            markCancelRequested()
             session.cancel()
         }
+
+        private fun markCancelRequested(): Job? =
+            _turn.getAndUpdate { it?.copy(cancelRequested = true) }?.job
 
         /**
          * Cancels the running turn as [cancel] does, and waits until it has ended.
@@ -304,8 +286,8 @@ public class Agent(
          * Closing an idle session sends nothing.
          */
         suspend fun cancelAndJoinTurn() {
-            val turn = _turn.value?.takeIf { it.isActive } ?: return
-            cancel()
+            val turn = markCancelRequested()?.takeIf { it.isActive } ?: return
+            session.cancel()
             turn.join()
         }
 

@@ -123,10 +123,7 @@ class PromptReceiptTest {
             transport.receive(transport.prompt())
             started.receive()
             assertEquals(running(), transport.nextUpdate())
-            transport.receive(TransportFrame.Single(JsonRpcNotification(
-                AcpMethod.AgentMethods.V2.SessionCancel.methodName,
-                ACPJson.encodeToJsonElement(CancelSessionNotification(sessionId)),
-            )))
+            transport.cancelPrompt()
             assertEquals(JsonRpcErrorCode.CANCELLED.code, transport.nextError().code)
             assertFalse(returnedFromCancelledIdle, "emitting a cancelled idle update before insertion must not return")
 
@@ -137,6 +134,73 @@ class PromptReceiptTest {
             protocol.cancelPendingIncomingRequests()
             assertEquals(JsonRpcErrorCode.CANCELLED.code, transport.nextError().code)
 
+            transport.assertAcceptsPrompt()
+        }
+    }
+
+    @Test
+    fun `an inner timeout before insertion only rejects as cancelled after a client cancel`() {
+        val cancelled = CompletableDeferred<Unit>()
+        val session = object : Session({ number ->
+            when (number) {
+                1 -> flow {
+                    emit(running())
+                    cancelled.await()
+                    throw CancellationException("aborted by the app")
+                }
+                2 -> flow<UpdateWithMeta> { withTimeout(0L) { awaitCancellation() } }
+                3 -> flow { emit(idle(StopReason.Cancelled)) }
+                else -> acceptedTurn()
+            }
+        }) {
+            override suspend fun cancel() {
+                cancelled.complete(Unit)
+            }
+        }
+        test(session) { transport, _ ->
+            transport.receive(transport.prompt())
+            assertEquals(running(), transport.nextUpdate())
+            transport.cancelPrompt()
+            assertEquals(JsonRpcErrorCode.CANCELLED.code, transport.nextError().code)
+
+            transport.receive(transport.prompt())
+            assertEquals(JsonRpcErrorCode.INTERNAL_ERROR.code, transport.nextError().code)
+
+            // The app can still explicitly reject a prompt as cancelled without a session/cancel.
+            transport.receive(transport.prompt())
+            assertEquals(JsonRpcErrorCode.CANCELLED.code, transport.nextError().code)
+            transport.assertAcceptsPrompt()
+        }
+    }
+
+    @Test
+    fun `an inner timeout after insertion only reports cancelled for the turn asked to stop`() {
+        val cancelled = CompletableDeferred<Unit>()
+        val session = object : Session({ number ->
+            if (number > 2) acceptedTurn() else flow {
+                emit(userMessage())
+                if (number == 1) cancelled.await()
+                withTimeout(0L) { awaitCancellation() }
+            }
+        }) {
+            override suspend fun cancel() {
+                cancelled.complete(Unit)
+            }
+        }
+        test(session) { transport, _ ->
+            transport.receive(transport.prompt())
+            assertEquals(messageId to listOf(userMessage()), transport.nextTurn(updates = 1))
+
+            // Rejecting a second prompt must leave the original turn registered for cancellation.
+            transport.receive(transport.prompt())
+            assertEquals(JsonRpcErrorCode.INVALID_PARAMS.code, transport.nextError().code)
+            transport.cancelPrompt()
+            assertEquals(idle(StopReason.Cancelled), transport.nextUpdate())
+
+            transport.receive(transport.prompt())
+            val (receipt, updates) = transport.nextTurn(updates = 2)
+            assertEquals(messageId, receipt)
+            assertEquals(listOf(userMessage(), idle(stopReason = null)), updates)
             transport.assertAcceptsPrompt()
         }
     }
@@ -427,6 +491,11 @@ class PromptReceiptTest {
             RequestId.create(nextPromptId++), AcpMethod.AgentMethods.V2.SessionPrompt.methodName,
             ACPJson.encodeToJsonElement(PromptRequest(sessionId, listOf(ContentBlock.Text("hello")))),
         ))
+
+        fun cancelPrompt() = receive(TransportFrame.Single(JsonRpcNotification(
+            AcpMethod.AgentMethods.V2.SessionCancel.methodName,
+            ACPJson.encodeToJsonElement(CancelSessionNotification(sessionId)),
+        )))
 
         fun closeSession(): TransportFrame.Single = TransportFrame.Single(JsonRpcRequest(
             RequestId.create(nextPromptId++), AcpMethod.AgentMethods.V2.SessionClose.methodName,

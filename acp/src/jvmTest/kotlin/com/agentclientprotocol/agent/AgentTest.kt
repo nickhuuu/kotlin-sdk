@@ -1234,6 +1234,41 @@ class AgentTest {
         }
     }
 
+    @Test
+    fun `an inner timeout is a failure unless the client cancelled that turn`() {
+        val started = CompletableDeferred<Unit>()
+        val abort = CompletableDeferred<Unit>()
+        val failed = CompletableDeferred<Unit>()
+        val promptHandler: PromptHandler = { content ->
+            if (assertIs<ContentBlock.Text>(content.single()).text == "cancel") {
+                started.complete(Unit)
+                abort.await()
+            }
+            try {
+                withTimeout(0L) { awaitCancellation() }
+            } finally {
+                failed.complete(Unit)
+            }
+        }
+        val cancelHandler: CancelHandler = {
+            abort.complete(Unit)
+            // Let the flow throw while its job is still active.
+            withTimeout(5.seconds) { failed.await() }
+        }
+
+        withTestAgentSession(promptHandler = promptHandler, cancelHandler = cancelHandler) { testAgent, session ->
+            testAgent.firePrompt(session.sessionId, "cancel", RequestId.create(361))
+            withTimeout(5.seconds) { started.await() }
+            testAgent.testCancel(CancelNotification(session.sessionId))
+            assertEquals(StopReason.CANCELLED, testAgent.receivePromptResponse(RequestId.create(361)).stopReason)
+
+            testAgent.firePrompt(session.sessionId, "timeout", RequestId.create(362))
+            val reply = assertIs<JsonRpcErrorResponse>(testAgent.transport.receiveTestMessages(1).single())
+            assertEquals(RequestId.create(362), reply.id)
+            assertEquals(JsonRpcErrorCode.INTERNAL_ERROR.code, reply.error.code)
+        }
+    }
+
     /*
      * A session/cancel can arrive just after the turn has answered, and AgentSession.cancel() may still suspend.
      * The client may start the next turn meanwhile, and that turn was never asked to stop: it must not be

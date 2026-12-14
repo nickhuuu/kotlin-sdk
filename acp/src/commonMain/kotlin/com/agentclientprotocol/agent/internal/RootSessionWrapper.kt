@@ -17,10 +17,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 
@@ -92,14 +94,9 @@ internal class RootSessionWrapper(
                         }
                     }
                 } catch (e: CancellationException) {
-                    /*
-                     * FIXME: a CancellationException that the app's own flow throws, such as an uncaught
-                     *  `withTimeout`, is treated as a client cancel: rethrowing it cancels `promptJob`, so the turn
-                     *  answers `cancelled` and the real failure is lost.
-                     *
-                     *  See https://github.com/agentclientprotocol/kotlin-sdk/issues/166.
-                     */
-                    throw e
+                    if (!currentCoroutineContext().isActive) throw e
+                    // An inner timeout failed the flow, not this job. Protocol maps an unwrapped cancellation to -32800.
+                    failure = IllegalStateException(e.message ?: "Prompt flow failed", e)
                 } catch (e: Throwable) {
                     failure = e
                 }
